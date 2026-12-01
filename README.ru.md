@@ -39,7 +39,7 @@ flowchart LR
 | Приложение | Python, Flask, PostgreSQL | CRUD todo-списка, конфиг через переменные окружения, retry подключения к БД |
 | Контейнеры | Docker, Docker Compose | Образ на `python:3.12-slim` с кэшированием слоя зависимостей; healthcheck БД и `depends_on: service_healthy` |
 | IaC | Terraform | Remote state в S3 (версии, шифрование, нативная блокировка через `use_lockfile`); VPC, подсеть, IGW, route table, Security Group, SSH key pair, EC2; AMI Ubuntu ищется через `data` source, без хардкода ID |
-| Настройка сервера | Ansible | Terraform только создаёт инфраструктуру; сервер настраивается идемпотентным плейбуком (`ansible/site.yml`). Роль `docker`: Docker Engine + плагин Compose из официального репозитория, сервис включён, `ubuntu` в группе `docker`. Роль деплоя приложения — в работе |
+| Настройка сервера | Ansible | Terraform только создаёт инфраструктуру; сервер настраивается идемпотентным плейбуком (`ansible/site.yml`). Роль `docker`: Docker Engine + плагин Compose из официального репозитория, сервис включён, `ubuntu` в группе `docker`. Роль `app`: `docker-compose.yml` из шаблона Jinja2, запуск приложения и PostgreSQL через `community.docker.docker_compose_v2`, ожидание `/health`; пароль БД хранится в `ansible-vault` |
 | Тестовая среда IaC | LocalStack | Отладка Terraform локально, без затрат на AWS |
 | CI/CD | GitHub Actions | `flake8` → сборка образа → сканирование Trivy → push в ghcr.io только из `main`; для PR — сборка и сканирование без публикации |
 | Безопасность | Trivy, Dependabot | Сканирование образа блокирует HIGH/CRITICAL уязвимости, для которых есть исправление; сторонние actions закреплены по SHA коммита; еженедельные PR от Dependabot для actions, pip и базового образа |
@@ -94,7 +94,10 @@ Job `terraform-plan` получает доступ к AWS без хранимы�
 ├── ansible/                    # настройка сервера
 │   ├── ansible.cfg
 │   ├── site.yml                # плейбук
-│   └── roles/docker/           # Docker Engine + плагин Compose
+│   ├── group_vars/app/         # vars.yml + vault.yml (зашифрованный пароль БД)
+│   └── roles/
+│       ├── docker/             # Docker Engine + плагин Compose
+│       └── app/                # шаблон docker-compose, приложение + PostgreSQL, health check
 ├── docker-compose.ghcr-test.yml # запуск опубликованного образа из ghcr.io локально
 ├── monitoring/prometheus.yml   # конфиг сбора метрик Prometheus
 └── k8s/                        # манифесты Kubernetes (namespace → secret → postgres → app → ingress)
@@ -139,9 +142,14 @@ cd ansible
 # inventory.ini (в .gitignore):
 #   [app]
 #   <instance_public_ip>
+# пароль vault хранится вне репозитория, путь задан в ansible.cfg:
+#   ~/.ansible/vault_pass_devops_todo  (chmod 600)
 ansible all -m ping
 ansible-playbook site.yml   # повторный запуск должен дать changed=0 (идемпотентность)
+curl http://<instance_public_ip>:5000/health   # {"status":"ok"}
 ```
+
+Порт БД (5432) наружу не публикуется: PostgreSQL доступен только контейнеру приложения внутри Docker-сети.
 
 После экспериментов — обязательно:
 
@@ -216,6 +224,10 @@ echo "$(minikube ip) todo-app.local" | sudo tee -a /etc/hosts
 - *Причина:* файл задач лежал не в `roles/<role>/tasks/main.yml`; пустую роль Ansible ошибкой не считает.
 - *Решение:* положить задачи в `roles/docker/tasks/main.yml`; проверка — `ansible-playbook site.yml --list-tasks`.
 
+**Ansible: `'vault_db_password' is undefined`, хотя `vars.yml` подхватывается**
+- *Причина:* `group_vars/app/vault.yml` не был записан — редактор `ansible-vault create` закрыли без сохранения.
+- *Решение:* создать файл заново через `ansible-vault create group_vars/app/vault.yml`; проверка — `ansible app -m debug -a "var=vault_db_password"`.
+
 ## Контроль стоимости AWS
 
 - Инстанс `t2.micro`, без NAT Gateway и ALB.
@@ -232,7 +244,8 @@ echo "$(minikube ip) todo-app.local" | sudo tee -a /etc/hosts
 - [x] Kubernetes на minikube + NGINX Ingress
 - [x] Terraform remote state: S3 + нативная блокировка (`use_lockfile`)
 - [x] OIDC для GitHub Actions → AWS вместо постоянных ключей
-- [ ] Ansible: настройка EC2 и деплой приложения (роль `docker` готова, роль приложения — в работе)
+- [x] Ansible: настройка EC2 и деплой приложения (роли `docker` и `app`, секреты в `ansible-vault`)
+- [ ] Ansible: роль мониторинга (Prometheus + Grafana на EC2), `ansible-lint` в CI
 - [x] Trivy: сканирование образа в pipeline
 - [x] Dependabot: еженедельные обновления actions, pip и Docker
 - [ ] SSH только с моего IP, доступ через SSM Session Manager

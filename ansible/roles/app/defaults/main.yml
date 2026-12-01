@@ -1,0 +1,5 @@
+app_dir: /opt/todo-app
+app_image: ghcr.io/madimuk/devops-todo-app:latest
+app_port: 5000
+db_name: tododb
+db_user: postgres
