@@ -62,7 +62,7 @@ jobs:
 
       - name: Install ansible-lint and collections
         run: |
-          pip install "26.11.1"
+          pip install "ansible-lint==26.11.1"
           ansible-galaxy collection install -r requirements.yml
           echo "dummy" > /tmp/vault_pass_dummy
 
