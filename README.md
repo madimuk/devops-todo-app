@@ -22,14 +22,19 @@ flowchart LR
             ec2[EC2 Ubuntu 24.04<br/>Docker + Compose]
             ec2 --- app[Flask app :5000]
             app --- db[(PostgreSQL 16)]
+            ec2 --- prom[Prometheus<br/>127.0.0.1:9090]
+            ec2 --- graf[Grafana<br/>127.0.0.1:3000]
+            ec2 --- node[node_exporter]
         end
     end
 
     reg -->|docker pull| ec2
     ans[Ansible<br/>site.yml] -->|SSH| ec2
-    prom[Prometheus] -->|scrape /metrics| app
-    graf[Grafana] --> prom
+    prom -->|scrape /metrics| app
+    prom -->|scrape| node
+    graf --> prom
     user[User] -->|HTTP :5000| app
+    user -.->|SSH tunnel| graf
 ```
 
 ## Tech stack
@@ -39,13 +44,13 @@ flowchart LR
 | Application | Python, Flask, PostgreSQL | Todo CRUD, configuration via environment variables, DB connection retry |
 | Containers | Docker, Docker Compose | Image based on `python:3.12-slim` with a cached dependency layer; DB healthcheck and `depends_on: service_healthy` |
 | IaC | Terraform | Remote state in S3 (versioning, encryption, native locking via `use_lockfile`); VPC, subnet, IGW, route table, Security Group, SSH key pair, EC2; Ubuntu AMI resolved via a `data` source instead of a hardcoded ID |
-| Configuration | Ansible | Terraform only provisions infrastructure; the server is configured by an idempotent playbook (`ansible/site.yml`). Role `docker`: Docker Engine + Compose plugin from the official repo, service enabled, `ubuntu` in the `docker` group. Role `app`: renders `docker-compose.yml` from a Jinja2 template, starts app + PostgreSQL via `community.docker.docker_compose_v2`, waits for `/health`; DB password stored in `ansible-vault` |
+| Configuration | Ansible | Terraform only provisions infrastructure; the server is configured by an idempotent playbook (`ansible/site.yml`). Role `docker`: Docker Engine + Compose plugin from the official repo, service enabled, `ubuntu` in the `docker` group. Role `app`: renders `docker-compose.yml` from a Jinja2 template, starts app + PostgreSQL via `community.docker.docker_compose_v2`, waits for `/health`. Role `monitoring`: Prometheus + Grafana + node_exporter as a separate Compose project joined to the app network, config change triggers a handler restart. Secrets (DB and Grafana passwords) stored in `ansible-vault` |
 | IaC test environment | LocalStack | Terraform debugged locally at zero AWS cost |
 | CI/CD | GitHub Actions | `flake8` → image build → Trivy scan → push to ghcr.io from `main` only; pull requests are built and scanned but not published |
 | Security | Trivy, Dependabot | Image scan blocks HIGH/CRITICAL vulnerabilities with an available fix; third-party actions pinned by commit SHA; weekly Dependabot PRs for actions, pip and the base image |
 | Cloud access | GitHub OIDC → AWS STS | `terraform plan` runs in CI with short-lived credentials from an IAM role — no AWS access keys stored in GitHub; trust policy pinned to this repo (`main` and pull requests) via the immutable `sub` claim |
 | Registry | GitHub Container Registry | `latest` and short commit SHA tags, so any version can be rolled back to |
-| Monitoring | Prometheus, Grafana | `/metrics` endpoint via `prometheus-flask-exporter`, Prometheus + Grafana in Docker Compose, dashboard for requests and errors |
+| Monitoring | Prometheus, Grafana, node_exporter | `/metrics` endpoint via `prometheus-flask-exporter`; locally — Prometheus + Grafana in Docker Compose; on EC2 — deployed by Ansible, host metrics via node_exporter, 7-day retention, Grafana datasource provisioned, UIs bound to `127.0.0.1` and reached via SSH tunnel |
 | Orchestration | Kubernetes (minikube), NGINX Ingress | Namespace, Secret, PostgreSQL with a PVC, app Deployment with 2 replicas and readiness/liveness probes on `/health`, Ingress |
 
 ## CI/CD pipeline
@@ -94,10 +99,11 @@ The `terraform-plan` job gets AWS credentials without any stored secrets: GitHub
 ├── ansible/                    # server configuration
 │   ├── ansible.cfg
 │   ├── site.yml                # playbook
-│   ├── group_vars/app/         # vars.yml + vault.yml (encrypted DB password)
+│   ├── group_vars/app/         # vars.yml + vault.yml (encrypted DB and Grafana passwords)
 │   └── roles/
 │       ├── docker/             # Docker Engine + Compose plugin
-│       └── app/                # docker-compose template, app + PostgreSQL, health check
+│       ├── app/                # docker-compose template, app + PostgreSQL, health check
+│       └── monitoring/         # Prometheus + Grafana + node_exporter on EC2
 ├── docker-compose.ghcr-test.yml # run the published image from ghcr.io locally
 ├── monitoring/prometheus.yml   # Prometheus scrape config
 └── k8s/                        # Kubernetes manifests (namespace → secret → postgres → app → ingress)
@@ -150,6 +156,14 @@ curl http://<instance_public_ip>:5000/health   # {"status":"ok"}
 ```
 
 The DB port (5432) is not published: PostgreSQL is reachable only from the app container on the Docker network.
+
+Prometheus (9090) and Grafana (3000) listen on `127.0.0.1` only and are not opened in the Security Group — open them through an SSH tunnel:
+
+```bash
+ssh -i ~/.ssh/aws-devops-todo -N -L 3000:localhost:3000 -L 9090:localhost:9090 ubuntu@<instance_public_ip>
+# Prometheus targets: http://localhost:9090/targets  (todo-app, node, prometheus — UP)
+# Grafana:            http://localhost:3000  (admin / password from vault; Prometheus datasource is provisioned)
+```
 
 Always clean up after experiments:
 
@@ -228,6 +242,10 @@ Real issues hit during the build and how they were fixed.
 - *Cause:* `group_vars/app/vault.yml` was never written — the `ansible-vault create` editor was closed without saving.
 - *Fix:* recreate it with `ansible-vault create group_vars/app/vault.yml`; check with `ansible app -m debug -a "var=vault_db_password"`.
 
+**Ansible: `Syntax error in template: unexpected '.'` in an ad-hoc command**
+- *Cause:* Ansible renders arguments with Jinja2, so Docker's Go template `{{.Names}}` is parsed as Jinja.
+- *Fix:* wrap it in `{% raw %}...{% endraw %}` or drop `--format`.
+
 ## AWS cost control
 
 - `t2.micro` instance, no NAT Gateway or ALB.
@@ -245,7 +263,8 @@ Real issues hit during the build and how they were fixed.
 - [x] Terraform remote state: S3 + native state locking (`use_lockfile`)
 - [x] OIDC for GitHub Actions → AWS instead of long-lived keys
 - [x] Ansible: EC2 configuration and app deployment (roles `docker` and `app`, secrets in `ansible-vault`)
-- [ ] Ansible: monitoring role (Prometheus + Grafana on EC2), `ansible-lint` in CI
+- [x] Ansible: monitoring role (Prometheus + Grafana + node_exporter on EC2)
+- [ ] `ansible-lint` in CI
 - [x] Trivy: image scanning in the pipeline
 - [x] Dependabot: weekly updates for actions, pip and Docker
 - [ ] SSH restricted to my IP, access via SSM Session Manager
