@@ -22,14 +22,19 @@ flowchart LR
             ec2[EC2 Ubuntu 24.04<br/>Docker + Compose]
             ec2 --- app[Flask app :5000]
             app --- db[(PostgreSQL 16)]
+            ec2 --- prom[Prometheus<br/>127.0.0.1:9090]
+            ec2 --- graf[Grafana<br/>127.0.0.1:3000]
+            ec2 --- node[node_exporter]
         end
     end
 
     reg -->|docker pull| ec2
     ans[Ansible<br/>site.yml] -->|SSH| ec2
-    prom[Prometheus] -->|scrape /metrics| app
-    graf[Grafana] --> prom
+    prom -->|scrape /metrics| app
+    prom -->|scrape| node
+    graf --> prom
     user[Пользователь] -->|HTTP :5000| app
+    user -.->|SSH-туннель| graf
 ```
 
 ## Стек
@@ -39,13 +44,13 @@ flowchart LR
 | Приложение | Python, Flask, PostgreSQL | CRUD todo-списка, конфиг через переменные окружения, retry подключения к БД |
 | Контейнеры | Docker, Docker Compose | Образ на `python:3.12-slim` с кэшированием слоя зависимостей; healthcheck БД и `depends_on: service_healthy` |
 | IaC | Terraform | Remote state в S3 (версии, шифрование, нативная блокировка через `use_lockfile`); VPC, подсеть, IGW, route table, Security Group, SSH key pair, EC2; AMI Ubuntu ищется через `data` source, без хардкода ID |
-| Настройка сервера | Ansible | Terraform только создаёт инфраструктуру; сервер настраивается идемпотентным плейбуком (`ansible/site.yml`). Роль `docker`: Docker Engine + плагин Compose из официального репозитория, сервис включён, `ubuntu` в группе `docker`. Роль `app`: `docker-compose.yml` из шаблона Jinja2, запуск приложения и PostgreSQL через `community.docker.docker_compose_v2`, ожидание `/health`; пароль БД хранится в `ansible-vault` |
+| Настройка сервера | Ansible | Terraform только создаёт инфраструктуру; сервер настраивается идемпотентным плейбуком (`ansible/site.yml`). Роль `docker`: Docker Engine + плагин Compose из официального репозитория, сервис включён, `ubuntu` в группе `docker`. Роль `app`: `docker-compose.yml` из шаблона Jinja2, запуск приложения и PostgreSQL через `community.docker.docker_compose_v2`, ожидание `/health`. Роль `monitoring`: Prometheus + Grafana + node_exporter отдельным Compose-проектом в сети приложения, изменение конфига перезапускает Prometheus через handler. Секреты (пароли БД и Grafana) хранятся в `ansible-vault` |
 | Тестовая среда IaC | LocalStack | Отладка Terraform локально, без затрат на AWS |
 | CI/CD | GitHub Actions | `flake8` → сборка образа → сканирование Trivy → push в ghcr.io только из `main`; для PR — сборка и сканирование без публикации |
 | Безопасность | Trivy, Dependabot | Сканирование образа блокирует HIGH/CRITICAL уязвимости, для которых есть исправление; сторонние actions закреплены по SHA коммита; еженедельные PR от Dependabot для actions, pip и базового образа |
 | Доступ в облако | GitHub OIDC → AWS STS | `terraform plan` выполняется в CI с временными кредами IAM-роли — никаких AWS-ключей в GitHub; trust policy привязана к этому репозиторию (`main` и pull request) через immutable `sub` claim |
 | Registry | GitHub Container Registry | Теги `latest` и короткий SHA коммита — можно откатиться на любую версию |
-| Мониторинг | Prometheus, Grafana | Эндпоинт `/metrics` через `prometheus-flask-exporter`, Prometheus + Grafana в Docker Compose, дашборд запросов и ошибок |
+| Мониторинг | Prometheus, Grafana, node_exporter | Эндпоинт `/metrics` через `prometheus-flask-exporter`; локально — Prometheus + Grafana в Docker Compose; на EC2 — разворачивается Ansible, метрики хоста через node_exporter, хранение 7 дней, datasource Grafana создаётся автоматически, интерфейсы слушают `127.0.0.1`, доступ через SSH-туннель |
 | Оркестрация | Kubernetes (minikube), NGINX Ingress | Namespace, Secret, PostgreSQL с PVC, Deployment приложения на 2 реплики с readiness/liveness-пробами на `/health`, Ingress |
 
 ## CI/CD pipeline
@@ -94,10 +99,11 @@ Job `terraform-plan` получает доступ к AWS без хранимы�
 ├── ansible/                    # настройка сервера
 │   ├── ansible.cfg
 │   ├── site.yml                # плейбук
-│   ├── group_vars/app/         # vars.yml + vault.yml (зашифрованный пароль БД)
+│   ├── group_vars/app/         # vars.yml + vault.yml (зашифрованные пароли БД и Grafana)
 │   └── roles/
 │       ├── docker/             # Docker Engine + плагин Compose
-│       └── app/                # шаблон docker-compose, приложение + PostgreSQL, health check
+│       ├── app/                # шаблон docker-compose, приложение + PostgreSQL, health check
+│       └── monitoring/         # Prometheus + Grafana + node_exporter на EC2
 ├── docker-compose.ghcr-test.yml # запуск опубликованного образа из ghcr.io локально
 ├── monitoring/prometheus.yml   # конфиг сбора метрик Prometheus
 └── k8s/                        # манифесты Kubernetes (namespace → secret → postgres → app → ingress)
@@ -150,6 +156,14 @@ curl http://<instance_public_ip>:5000/health   # {"status":"ok"}
 ```
 
 Порт БД (5432) наружу не публикуется: PostgreSQL доступен только контейнеру приложения внутри Docker-сети.
+
+Prometheus (9090) и Grafana (3000) слушают только `127.0.0.1` и не открыты в Security Group — доступ через SSH-туннель:
+
+```bash
+ssh -i ~/.ssh/aws-devops-todo -N -L 3000:localhost:3000 -L 9090:localhost:9090 ubuntu@<instance_public_ip>
+# цели Prometheus: http://localhost:9090/targets  (todo-app, node, prometheus — UP)
+# Grafana:         http://localhost:3000  (admin / пароль из vault; datasource Prometheus создаётся автоматически)
+```
 
 После экспериментов — обязательно:
 
@@ -228,6 +242,10 @@ echo "$(minikube ip) todo-app.local" | sudo tee -a /etc/hosts
 - *Причина:* `group_vars/app/vault.yml` не был записан — редактор `ansible-vault create` закрыли без сохранения.
 - *Решение:* создать файл заново через `ansible-vault create group_vars/app/vault.yml`; проверка — `ansible app -m debug -a "var=vault_db_password"`.
 
+**Ansible: `Syntax error in template: unexpected '.'` в ad-hoc команде**
+- *Причина:* Ansible прогоняет аргументы через Jinja2, и Go-шаблон Docker `{{.Names}}` воспринимается как Jinja.
+- *Решение:* обернуть в `{% raw %}...{% endraw %}` или обойтись без `--format`.
+
 ## Контроль стоимости AWS
 
 - Инстанс `t2.micro`, без NAT Gateway и ALB.
@@ -245,7 +263,8 @@ echo "$(minikube ip) todo-app.local" | sudo tee -a /etc/hosts
 - [x] Terraform remote state: S3 + нативная блокировка (`use_lockfile`)
 - [x] OIDC для GitHub Actions → AWS вместо постоянных ключей
 - [x] Ansible: настройка EC2 и деплой приложения (роли `docker` и `app`, секреты в `ansible-vault`)
-- [ ] Ansible: роль мониторинга (Prometheus + Grafana на EC2), `ansible-lint` в CI
+- [x] Ansible: роль мониторинга (Prometheus + Grafana + node_exporter на EC2)
+- [ ] `ansible-lint` в CI
 - [x] Trivy: сканирование образа в pipeline
 - [x] Dependabot: еженедельные обновления actions, pip и Docker
 - [ ] SSH только с моего IP, доступ через SSM Session Manager

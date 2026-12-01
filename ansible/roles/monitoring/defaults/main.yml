@@ -1,0 +1,7 @@
+monitoring_dir: /opt/monitoring
+app_network: todo-app_default
+app_target: todo-app:5000
+prometheus_image: prom/prometheus:latest
+grafana_image: grafana/grafana:latest
+node_exporter_image: prom/node-exporter:latest
+prometheus_retention: 7d
