@@ -44,16 +44,16 @@
   ansible.builtin.uri:
     url: http://localhost:9090/-/ready
     status_code: 200
-  register: prom
+  register: monitoring_prom
   retries: 10
   delay: 3
-  until: prom.status == 200
+  until: monitoring_prom.status == 200
 
 - name: Wait for Grafana
   ansible.builtin.uri:
     url: http://localhost:3000/api/health
     status_code: 200
-  register: graf
+  register: monitoring_graf
   retries: 15
   delay: 3
-  until: graf.status == 200
+  until: monitoring_graf.status == 200

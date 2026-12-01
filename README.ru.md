@@ -46,7 +46,7 @@ flowchart LR
 | IaC | Terraform | Remote state в S3 (версии, шифрование, нативная блокировка через `use_lockfile`); VPC, подсеть, IGW, route table, Security Group, SSH key pair, EC2; AMI Ubuntu ищется через `data` source, без хардкода ID |
 | Настройка сервера | Ansible | Terraform только создаёт инфраструктуру; сервер настраивается идемпотентным плейбуком (`ansible/site.yml`). Роль `docker`: Docker Engine + плагин Compose из официального репозитория, сервис включён, `ubuntu` в группе `docker`. Роль `app`: `docker-compose.yml` из шаблона Jinja2, запуск приложения и PostgreSQL через `community.docker.docker_compose_v2`, ожидание `/health`. Роль `monitoring`: Prometheus + Grafana + node_exporter отдельным Compose-проектом в сети приложения, изменение конфига перезапускает Prometheus через handler. Секреты (пароли БД и Grafana) хранятся в `ansible-vault` |
 | Тестовая среда IaC | LocalStack | Отладка Terraform локально, без затрат на AWS |
-| CI/CD | GitHub Actions | `flake8` → сборка образа → сканирование Trivy → push в ghcr.io только из `main`; для PR — сборка и сканирование без публикации |
+| CI/CD | GitHub Actions | `flake8` → сборка образа → сканирование Trivy → push в ghcr.io только из `main`; для PR — сборка и сканирование без публикации; `ansible-lint` (профиль production) на каждый push/PR |
 | Безопасность | Trivy, Dependabot | Сканирование образа блокирует HIGH/CRITICAL уязвимости, для которых есть исправление; сторонние actions закреплены по SHA коммита; еженедельные PR от Dependabot для actions, pip и базового образа |
 | Доступ в облако | GitHub OIDC → AWS STS | `terraform plan` выполняется в CI с временными кредами IAM-роли — никаких AWS-ключей в GitHub; trust policy привязана к этому репозиторию (`main` и pull request) через immutable `sub` claim |
 | Registry | GitHub Container Registry | Теги `latest` и короткий SHA коммита — можно откатиться на любую версию |
@@ -62,6 +62,7 @@ flowchart LR
     build --> scan[Trivy scan<br/>HIGH/CRITICAL = fail]
     scan -->|только push в main| publish[push в ghcr.io<br/>:latest, :sha-xxxxxxx]
     lint --> plan[terraform plan<br/>OIDC → AWS, read-only роль]
+    push --> alint[ansible-lint<br/>профиль production]
 ```
 
 - `lint` и `build` идут последовательно (`needs: lint`) — сломанный код не превращается в образ.
@@ -69,6 +70,7 @@ flowchart LR
 - Для pull request образ собирается, но не публикуется: проверяем Dockerfile, не засоряя registry.
 - Авторизация в ghcr.io через встроенный `GITHUB_TOKEN` с минимальными правами (`packages: write`).
 - Кэш слоёв Docker хранится в GitHub Actions cache — повторные сборки быстрее.
+- `ansible-lint` — отдельная независимая джоба с закреплённой версией; коллекции ставятся из `ansible/requirements.yml`. Vault в CI не расшифровывается — фиктивный `ANSIBLE_VAULT_PASSWORD_FILE` подменяет локальный путь из `ansible.cfg`.
 
 ### Доступ в AWS без ключей через OIDC
 
@@ -99,6 +101,7 @@ Job `terraform-plan` получает доступ к AWS без хранимы�
 ├── ansible/                    # настройка сервера
 │   ├── ansible.cfg
 │   ├── site.yml                # плейбук
+│   ├── requirements.yml        # коллекции Ansible (community.docker)
 │   ├── group_vars/app/         # vars.yml + vault.yml (зашифрованные пароли БД и Grafana)
 │   └── roles/
 │       ├── docker/             # Docker Engine + плагин Compose
@@ -151,6 +154,8 @@ cd ansible
 # пароль vault хранится вне репозитория, путь задан в ansible.cfg:
 #   ~/.ansible/vault_pass_devops_todo  (chmod 600)
 ansible all -m ping
+ansible-galaxy collection install -r requirements.yml
+ansible-lint                # должен проходить профиль production
 ansible-playbook site.yml   # повторный запуск должен дать changed=0 (идемпотентность)
 curl http://<instance_public_ip>:5000/health   # {"status":"ok"}
 ```
@@ -246,6 +251,14 @@ echo "$(minikube ip) todo-app.local" | sudo tee -a /etc/hosts
 - *Причина:* Ansible прогоняет аргументы через Jinja2, и Go-шаблон Docker `{{.Names}}` воспринимается как Jinja.
 - *Решение:* обернуть в `{% raw %}...{% endraw %}` или обойтись без `--format`.
 
+**ansible-lint: `Ansible CLI (2.21.6) and python module (2.16.3) versions do not match`**
+- *Причина:* две установки Ansible — CLI из pipx, а `ansible-lint` из apt со своим старым ansible-core.
+- *Решение:* удалить apt-пакеты и поставить линтер в то же окружение pipx: `pipx inject --include-apps ansible ansible-lint`.
+
+**ansible-lint: `var-naming[no-role-prefix]`**
+- *Причина:* переменные в defaults и `register` ролей не начинались с имени роли (`db_name`, `prometheus_image`, `health`).
+- *Решение:* переименовать в `app_*` / `monitoring_*`; прогон после переименования дал `changed=0` — рефакторинг не изменил отрендеренные файлы.
+
 ## Контроль стоимости AWS
 
 - Инстанс `t2.micro`, без NAT Gateway и ALB.
@@ -264,7 +277,7 @@ echo "$(minikube ip) todo-app.local" | sudo tee -a /etc/hosts
 - [x] OIDC для GitHub Actions → AWS вместо постоянных ключей
 - [x] Ansible: настройка EC2 и деплой приложения (роли `docker` и `app`, секреты в `ansible-vault`)
 - [x] Ansible: роль мониторинга (Prometheus + Grafana + node_exporter на EC2)
-- [ ] `ansible-lint` в CI
+- [x] `ansible-lint` в CI (профиль production)
 - [x] Trivy: сканирование образа в pipeline
 - [x] Dependabot: еженедельные обновления actions, pip и Docker
 - [ ] SSH только с моего IP, доступ через SSM Session Manager

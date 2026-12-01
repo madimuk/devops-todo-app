@@ -46,7 +46,7 @@ flowchart LR
 | IaC | Terraform | Remote state in S3 (versioning, encryption, native locking via `use_lockfile`); VPC, subnet, IGW, route table, Security Group, SSH key pair, EC2; Ubuntu AMI resolved via a `data` source instead of a hardcoded ID |
 | Configuration | Ansible | Terraform only provisions infrastructure; the server is configured by an idempotent playbook (`ansible/site.yml`). Role `docker`: Docker Engine + Compose plugin from the official repo, service enabled, `ubuntu` in the `docker` group. Role `app`: renders `docker-compose.yml` from a Jinja2 template, starts app + PostgreSQL via `community.docker.docker_compose_v2`, waits for `/health`. Role `monitoring`: Prometheus + Grafana + node_exporter as a separate Compose project joined to the app network, config change triggers a handler restart. Secrets (DB and Grafana passwords) stored in `ansible-vault` |
 | IaC test environment | LocalStack | Terraform debugged locally at zero AWS cost |
-| CI/CD | GitHub Actions | `flake8` → image build → Trivy scan → push to ghcr.io from `main` only; pull requests are built and scanned but not published |
+| CI/CD | GitHub Actions | `flake8` → image build → Trivy scan → push to ghcr.io from `main` only; pull requests are built and scanned but not published; `ansible-lint` (production profile) on every push/PR |
 | Security | Trivy, Dependabot | Image scan blocks HIGH/CRITICAL vulnerabilities with an available fix; third-party actions pinned by commit SHA; weekly Dependabot PRs for actions, pip and the base image |
 | Cloud access | GitHub OIDC → AWS STS | `terraform plan` runs in CI with short-lived credentials from an IAM role — no AWS access keys stored in GitHub; trust policy pinned to this repo (`main` and pull requests) via the immutable `sub` claim |
 | Registry | GitHub Container Registry | `latest` and short commit SHA tags, so any version can be rolled back to |
@@ -62,6 +62,7 @@ flowchart LR
     build --> scan[Trivy scan<br/>HIGH/CRITICAL = fail]
     scan -->|push to main only| publish[push to ghcr.io<br/>:latest, :sha-xxxxxxx]
     lint --> plan[terraform plan<br/>OIDC → AWS, read-only role]
+    push --> alint[ansible-lint<br/>production profile]
 ```
 
 - `lint` and `build` run sequentially (`needs: lint`), so broken code never becomes an image.
@@ -69,6 +70,7 @@ flowchart LR
 - For pull requests the image is built but not published: the Dockerfile is validated without cluttering the registry.
 - Authentication to ghcr.io uses the built-in `GITHUB_TOKEN` with least-privilege permissions (`packages: write`).
 - Docker layer cache is stored in the GitHub Actions cache to speed up rebuilds.
+- `ansible-lint` runs as an independent job with a pinned version; collections come from `ansible/requirements.yml`. The vault is never decrypted in CI — a dummy `ANSIBLE_VAULT_PASSWORD_FILE` overrides the local path from `ansible.cfg`.
 
 ### Keyless AWS access via OIDC
 
@@ -99,6 +101,7 @@ The `terraform-plan` job gets AWS credentials without any stored secrets: GitHub
 ├── ansible/                    # server configuration
 │   ├── ansible.cfg
 │   ├── site.yml                # playbook
+│   ├── requirements.yml        # Ansible collections (community.docker)
 │   ├── group_vars/app/         # vars.yml + vault.yml (encrypted DB and Grafana passwords)
 │   └── roles/
 │       ├── docker/             # Docker Engine + Compose plugin
@@ -151,6 +154,8 @@ cd ansible
 # vault password is kept outside the repo, path set in ansible.cfg:
 #   ~/.ansible/vault_pass_devops_todo  (chmod 600)
 ansible all -m ping
+ansible-galaxy collection install -r requirements.yml
+ansible-lint                # must pass the production profile
 ansible-playbook site.yml   # second run must report changed=0 (idempotency)
 curl http://<instance_public_ip>:5000/health   # {"status":"ok"}
 ```
@@ -246,6 +251,14 @@ Real issues hit during the build and how they were fixed.
 - *Cause:* Ansible renders arguments with Jinja2, so Docker's Go template `{{.Names}}` is parsed as Jinja.
 - *Fix:* wrap it in `{% raw %}...{% endraw %}` or drop `--format`.
 
+**ansible-lint: `Ansible CLI (2.21.6) and python module (2.16.3) versions do not match`**
+- *Cause:* two Ansible installs — the CLI from pipx, while `ansible-lint` came from apt with its own old ansible-core.
+- *Fix:* remove the apt packages and install the linter into the same pipx venv: `pipx inject --include-apps ansible ansible-lint`.
+
+**ansible-lint: `var-naming[no-role-prefix]`**
+- *Cause:* role defaults and `register` variables did not start with the role name (`db_name`, `prometheus_image`, `health`).
+- *Fix:* rename to `app_*` / `monitoring_*`; a playbook run after the rename reported `changed=0`, proving the refactor did not change the rendered files.
+
 ## AWS cost control
 
 - `t2.micro` instance, no NAT Gateway or ALB.
@@ -264,7 +277,7 @@ Real issues hit during the build and how they were fixed.
 - [x] OIDC for GitHub Actions → AWS instead of long-lived keys
 - [x] Ansible: EC2 configuration and app deployment (roles `docker` and `app`, secrets in `ansible-vault`)
 - [x] Ansible: monitoring role (Prometheus + Grafana + node_exporter on EC2)
-- [ ] `ansible-lint` in CI
+- [x] `ansible-lint` in CI (production profile)
 - [x] Trivy: image scanning in the pipeline
 - [x] Dependabot: weekly updates for actions, pip and Docker
 - [ ] SSH restricted to my IP, access via SSM Session Manager

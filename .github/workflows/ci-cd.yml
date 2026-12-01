@@ -38,6 +38,38 @@ jobs:
           flake8 app.py --max-line-length=120 --extend-ignore=E203
 
   # ---------------------------------------------------------------
+  # Job: проверка Ansible-ролей и плейбука
+  # ---------------------------------------------------------------
+  ansible-lint:
+    name: Lint Ansible
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ansible
+    env:
+      # ansible.cfg ссылается на локальный файл пароля vault, в CI его нет.
+      # Для линтинга расшифровка не нужна — подставляем пустой файл.
+      ANSIBLE_VAULT_PASSWORD_FILE: /tmp/vault_pass_dummy
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install ansible-lint and collections
+        run: |
+          pip install "ansible-lint==26.11.1"
+          ansible-galaxy collection install -r requirements.yml
+          echo "dummy" > /tmp/vault_pass_dummy
+
+      - name: Run ansible-lint
+        run: ansible-lint
+
+  # ---------------------------------------------------------------
   # Job 2: сборка → сканирование Trivy → публикация.
   # Публикация в registry только для пушей в main и только если скан чистый.
   # ---------------------------------------------------------------
