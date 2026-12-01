@@ -24,7 +24,7 @@
   ansible.builtin.uri:
     url: "http://localhost:{{ app_port }}/health"
     status_code: 200
-  register: health
+  register: app_health
   retries: 10
   delay: 3
-  until: health.status == 200
+  until: app_health.status == 200

@@ -1,11 +1,11 @@
 # Managed by Ansible — do not edit on the server
 services:
   prometheus:
-    image: {{ prometheus_image }}
+    image: {{ monitoring_prometheus_image }}
     container_name: prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml
-      - --storage.tsdb.retention.time={{ prometheus_retention }}
+      - --storage.tsdb.retention.time={{ monitoring_prometheus_retention }}
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
@@ -15,7 +15,7 @@ services:
     restart: unless-stopped
 
   node-exporter:
-    image: {{ node_exporter_image }}
+    image: {{ monitoring_node_exporter_image }}
     container_name: node-exporter
     command:
       - --path.rootfs=/host
@@ -26,7 +26,7 @@ services:
     restart: unless-stopped
 
   grafana:
-    image: {{ grafana_image }}
+    image: {{ monitoring_grafana_image }}
     container_name: grafana
     environment:
       GF_SECURITY_ADMIN_USER: admin
@@ -43,7 +43,7 @@ services:
 networks:
   monitoring:
   app:
-    name: {{ app_network }}
+    name: {{ monitoring_app_network }}
     external: true
 
 volumes:
