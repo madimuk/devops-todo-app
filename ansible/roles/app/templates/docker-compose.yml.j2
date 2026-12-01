@@ -1,0 +1,36 @@
+# Managed by Ansible — do not edit on the server
+services:
+  app:
+    image: {{ app_image }}
+    container_name: todo-app
+    ports:
+      - "{{ app_port }}:5000"
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: {{ db_name }}
+      DB_USER: {{ db_user }}
+      DB_PASSWORD: "{{ db_password }}"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    container_name: todo-db
+    environment:
+      POSTGRES_DB: {{ db_name }}
+      POSTGRES_USER: {{ db_user }}
+      POSTGRES_PASSWORD: "{{ db_password }}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U {{ db_user }}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  pgdata:

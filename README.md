@@ -39,7 +39,7 @@ flowchart LR
 | Application | Python, Flask, PostgreSQL | Todo CRUD, configuration via environment variables, DB connection retry |
 | Containers | Docker, Docker Compose | Image based on `python:3.12-slim` with a cached dependency layer; DB healthcheck and `depends_on: service_healthy` |
 | IaC | Terraform | Remote state in S3 (versioning, encryption, native locking via `use_lockfile`); VPC, subnet, IGW, route table, Security Group, SSH key pair, EC2; Ubuntu AMI resolved via a `data` source instead of a hardcoded ID |
-| Configuration | Ansible | Terraform only provisions infrastructure; the server is configured by an idempotent playbook (`ansible/site.yml`). Role `docker`: Docker Engine + Compose plugin from the official repo, service enabled, `ubuntu` in the `docker` group. App deployment role — in progress |
+| Configuration | Ansible | Terraform only provisions infrastructure; the server is configured by an idempotent playbook (`ansible/site.yml`). Role `docker`: Docker Engine + Compose plugin from the official repo, service enabled, `ubuntu` in the `docker` group. Role `app`: renders `docker-compose.yml` from a Jinja2 template, starts app + PostgreSQL via `community.docker.docker_compose_v2`, waits for `/health`; DB password stored in `ansible-vault` |
 | IaC test environment | LocalStack | Terraform debugged locally at zero AWS cost |
 | CI/CD | GitHub Actions | `flake8` → image build → Trivy scan → push to ghcr.io from `main` only; pull requests are built and scanned but not published |
 | Security | Trivy, Dependabot | Image scan blocks HIGH/CRITICAL vulnerabilities with an available fix; third-party actions pinned by commit SHA; weekly Dependabot PRs for actions, pip and the base image |
@@ -94,7 +94,10 @@ The `terraform-plan` job gets AWS credentials without any stored secrets: GitHub
 ├── ansible/                    # server configuration
 │   ├── ansible.cfg
 │   ├── site.yml                # playbook
-│   └── roles/docker/           # Docker Engine + Compose plugin
+│   ├── group_vars/app/         # vars.yml + vault.yml (encrypted DB password)
+│   └── roles/
+│       ├── docker/             # Docker Engine + Compose plugin
+│       └── app/                # docker-compose template, app + PostgreSQL, health check
 ├── docker-compose.ghcr-test.yml # run the published image from ghcr.io locally
 ├── monitoring/prometheus.yml   # Prometheus scrape config
 └── k8s/                        # Kubernetes manifests (namespace → secret → postgres → app → ingress)
@@ -139,9 +142,14 @@ cd ansible
 # inventory.ini (git-ignored):
 #   [app]
 #   <instance_public_ip>
+# vault password is kept outside the repo, path set in ansible.cfg:
+#   ~/.ansible/vault_pass_devops_todo  (chmod 600)
 ansible all -m ping
 ansible-playbook site.yml   # second run must report changed=0 (idempotency)
+curl http://<instance_public_ip>:5000/health   # {"status":"ok"}
 ```
+
+The DB port (5432) is not published: PostgreSQL is reachable only from the app container on the Docker network.
 
 Always clean up after experiments:
 
@@ -216,6 +224,10 @@ Real issues hit during the build and how they were fixed.
 - *Cause:* the tasks file was not at `roles/<role>/tasks/main.yml`; Ansible does not treat an empty role as an error.
 - *Fix:* put tasks into `roles/docker/tasks/main.yml`; check with `ansible-playbook site.yml --list-tasks`.
 
+**Ansible: `'vault_db_password' is undefined` while `vars.yml` is loaded**
+- *Cause:* `group_vars/app/vault.yml` was never written — the `ansible-vault create` editor was closed without saving.
+- *Fix:* recreate it with `ansible-vault create group_vars/app/vault.yml`; check with `ansible app -m debug -a "var=vault_db_password"`.
+
 ## AWS cost control
 
 - `t2.micro` instance, no NAT Gateway or ALB.
@@ -232,7 +244,8 @@ Real issues hit during the build and how they were fixed.
 - [x] Kubernetes on minikube + NGINX Ingress
 - [x] Terraform remote state: S3 + native state locking (`use_lockfile`)
 - [x] OIDC for GitHub Actions → AWS instead of long-lived keys
-- [ ] Ansible: EC2 configuration and app deployment (`docker` role done, app role in progress)
+- [x] Ansible: EC2 configuration and app deployment (roles `docker` and `app`, secrets in `ansible-vault`)
+- [ ] Ansible: monitoring role (Prometheus + Grafana on EC2), `ansible-lint` in CI
 - [x] Trivy: image scanning in the pipeline
 - [x] Dependabot: weekly updates for actions, pip and Docker
 - [ ] SSH restricted to my IP, access via SSM Session Manager
